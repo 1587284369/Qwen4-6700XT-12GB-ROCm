@@ -6,6 +6,19 @@ AMD Radeon RX 6700 XT (gfx1031, 12GB) + Ryzen 9 5900X + 32GB DDR4 上跑 Qwen4-3
 
 ---
 
+---
+
+## 预编译版（免编译）
+
+**:package: [release/llama-rocm-gfx1031-win64.zip](release/llama-rocm-gfx1031-win64.zip) (94.4 MB)**
+
+RX 6700 XT 上可直接运行的 llama.cpp ROCm 后端，含完整运行时和 gfx1031 内核。
+解压即用，不需要 MSVC、不需要 ROCm SDK、不需要编译。
+
+SHA256: `f6e18c63d0f49eb8bc584c32ea6252804b909f640bb9da5602ed829f03bf5f01`
+
+详细说明见 [release/README.md](release/README.md)。
+
 ## 硬件
 
 | 部件 | 型号 | 规格 |
@@ -318,3 +331,4 @@ llama-server.exe `
 
 实测数据和脚本：MIT
 Qwen4 模型：Apache 2.0（阿里）
+
