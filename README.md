@@ -7,6 +7,10 @@ RDNA2 + 官方 llama.cpp 的实际上限在 35-39 tok/s，而且**必须自己�
 
 这里有一份**编译好的、解压即用的二进制**，和全部实测数据。
 
+> **2026-12-19 更新**：补测了官方 Strata 引擎作为对照（见文末「附：Strata 官方引擎对照实测」）。
+> 结论是它在本机 decode 只有 28–31 tok/s、512K 掉到 4 tok/s，且显存锁死整卡、AMD 上无法运行时让出。
+> **本仓库的自编译方案仍是 12GB RDNA2 上的更好选择。**
+
 ---
 
 ## 快速开始（3 分钟）
@@ -192,6 +196,108 @@ Unsloth 官方的表是 **RAM + VRAM 合计**，不是显存需求：
 
 ---
 
+## 附：Strata 官方引擎对照实测（2026-12-19）
+
+上面第 ① 节提到「同一张卡、同一类引擎能差 30 倍」，但那是转述别人的数字。
+这里补一份**在这张 RX 6700 XT 上、用官方 Strata 引擎跑出来的第一手数据**，给那张表一个本机参照。
+
+> **不是推荐方案。** Strata 是官方闭源引擎，与本仓库"自编译 llama.cpp"的路线不同；实测结论是**它在 RDNA2 上并不更快，且资源独占严重**。列在这里只是为了回答"定制引擎到底能快多少"。
+
+### 测试条件
+
+| 项 | 值 |
+|---|---|
+| 引擎 | Strata Terminal `0.2.34`（engine `0.1.84-windows-x86_64-hip-rdna2`） |
+| 模型 | Qwen4-35B-A3B **Compact**（`.strata` 格式，Q4 级，实下 15.3 GB） |
+| 后端 | HIP（rdna2） |
+| 参数 | `--vision off --mtp off --tune skip --kv int8` |
+| 硬件 | 同本文（RX 6700 XT 12GB + 5900X + 32GB DDR4-2666） |
+
+**注意**：Strata **不认标准 GGUF**，不能用本文主角 `UD-IQ2_XXS`。它必须下自己的 `.strata` 包（Compact / Balanced / Ultra 三档）。所以下面是 **Q4 级 vs 2-bit** 的对比，量化档位不同，仅供参考。
+
+### 速度对比
+
+| 指标 | **Strata Compact（Q4级）** | **llama.cpp + IQ2_XXS（本文方案）** |
+|---|---|---|
+| 短上下文 decode | 28–31 tok/s | **38.1 tok/s** |
+| prefill | **540 tok/s** | 177 tok/s |
+| 512K decode | **4.0 tok/s** | 15.88 tok/s |
+| 加载（冷启动，读盘） | 13–14 s（437 MB/s） | 10 s |
+| 加载（热启动，页缓存） | 3.1–3.4 s（2045 MB/s） | — |
+| 显存占用 | **10.3–11.2 GB（锁死整卡）** | 约 8.7 GB（`-ncmoe 12`，CPU 分担） |
+
+**结论：Strata decode 慢 20–25%，但 prefill 快 3 倍。** 短对话用 llama.cpp，喂长文档 Strata 有优势——如果等得起首字延迟的话（见下）。
+
+### 首字延迟（TTFT）—— 本文没有的指标
+
+流式请求逐 chunk 计时。**`TTFT ≈ prompt_tokens / 540`**，几乎全是 prefill 时间。
+
+| 输入规模 | prompt tok | **TTFT** | decode tps |
+|---|---|---|---|
+| ~100 字符 | 94 | **1.33 s** | 27.8 |
+| ~3,000 字符 | 1,714 | **3.40 s** | 30.7 |
+| ~30,000 字符 | 16,803 | **31.0 s** | 31.4 |
+| ~150,000 字符 | 83,862 | **154.7 s** | 26.5 |
+
+**decode tps 与输入长度无关（27–31），但首字要等 `prompt/540` 秒。**
+8 万 token 的输入，用户得先盯着空屏 **2.6 分钟**才开始出字。
+
+### 512K：能跑，但慢到不可用
+
+实测大海捞针（唯一事实埋在大段重复填充中间）：
+
+| prompt tok | 占 512K | 耗时 | prefill | 是否答对 |
+|---|---|---|---|---|
+| 102,069 | 19% | 192 s | 531 tok/s | ✅ |
+| 323,069 | 62% | 557 s | 580 tok/s | ✅ |
+| **493,069** | **94%** | **941 s** | 524 tok/s | ✅ |
+
+能回忆正确，但 **decode 掉到 4.0 tok/s**：KV 从 1.29 GiB 涨到 4.92 GiB，专家缓存从 5517 slots 被挤到 2367，命中率 95% → 74%。
+**等完 15.7 分钟的首字，再以 4 tok/s 吐字，实际不可用。**
+
+对比本文 llama.cpp 在 512K 的 15.88 tok/s——**本文方案在这个尺度上快 4 倍**。
+
+### ⚠️ AMD 卡上无法运行时归还显存
+
+Strata 有个 `POST /v1/vram` 可以在运行时把显存让给其他程序（设计用于"挂着让它待命，打游戏时让位"）。实测：
+
+```
+POST /v1/vram {"reserve_mib": 6000}
+→ 422 "VRAM needs an engine started with --vram-elastic (NVIDIA GPU, --serve)"
+```
+
+**该功能仅 NVIDIA。** 在 RDNA2 上，Strata 一旦启动就锁死 10.3–11.2 GB，**没有任何办法在不停止进程的前提下释放**，空闲多久都不会自动卸载（源码 `serve\server.py:4739` 默认 `idle_unload_s = 0`，帮助原文 `default: never`）。
+
+**这可能是「AMD 定制引擎数字差异巨大」的一部分原因**：配套的显存调度机制在 AMD 上不可用。
+
+### ⚠️ 512K 超出模型原生训练上限
+
+模型原生 256K。开 512K 时 Strata 的 `--plan` 声称会自动加 rope scaling，但**实际生成的启动参数里没有** `--rope-scaling`。引擎日志警告：
+
+```
+WARNING: --max-context 524288 is past the model's trained context of 262144
+and no rope scaling is active: positions past it rotate by angles the model
+never saw, and it can lose track there.
+```
+
+实测 493K 仍答对（单点回忆），但这是简单任务，**未验证复杂推理在 256K 以上是否可靠**。
+
+对比：本文 llama.cpp 的 512K 是 `-c 524288` 直接分配 KV cache，未涉及 rope 外推。
+
+### 一句话总结
+
+| | 本文方案（llama.cpp 自编译） | Strata 官方引擎 |
+|---|---|---|
+| decode | **38 tok/s 更快** | 28–31 tok/s |
+| prefill | 177 tok/s | **540 tok/s 快 3 倍** |
+| 512K 可用性 | **15.88 tok/s 可用** | 4.0 tok/s 不可用 |
+| 显存 | CPU 分担，约 8.7 GB | **锁死整卡 10.3 GB，AMD 无法让位** |
+| 模型格式 | 任意 GGUF（可换量化） | 只能用它自己的 `.strata` |
+
+**在 12GB 的 RDNA2 卡上，自编译 llama.cpp + `-ncmoe` 仍是更实用的选择。**
+
+---
+
 ## 模型能力实测
 
 ### 智力测试 12/12 全对（每题跑 3 次）
@@ -281,6 +387,10 @@ cmake --build build --target llama-server --parallel 12
 | [`scripts/intelligence-test.py`](scripts/intelligence-test.py) | 12 题智力测试（程序化判分） |
 | [`scripts/fit-target-test.ps1`](scripts/fit-target-test.ps1) | fit-target 实验 |
 | [`scripts/moe-cache-test.ps1`](scripts/moe-cache-test.ps1) | 专家缓存对比 |
+| [`scripts/measure-ttft.py`](scripts/measure-ttft.py) | **首字延迟（TTFT）/ decode / prefill 四档输入分段测量** |
+| [`scripts/measure-ttft2.py`](scripts/measure-ttft2.py) | 区分「首个思考 token」与「首个正文 token」，对比 effort 设置 |
+
+两个 `measure-ttft` 脚本默认打 `http://127.0.0.1:8080/v1`（Strata），换成你自己的端口和模型名即可用于 llama-server。
 
 脚本里的路径是本机的，用前改成你自己的。
 
